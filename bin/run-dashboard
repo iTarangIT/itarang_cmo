@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+PROFILE_DIR="/opt/data/profiles/itarang_cmo"
+TMUX_BIN="$PROFILE_DIR/bin/tmux"
+SESSION="cmo-dashboard"
+HEALTH_CHECK="$PROFILE_DIR/bin/dashboard-session-healthy"
+SERVER="$PROFILE_DIR/dashboard/dashboard_server.py"
+
+if "$HEALTH_CHECK" "$SESSION" 8080 "$SERVER" 2>/dev/null; then
+  exit 0
+fi
+"$TMUX_BIN" kill-session -t "$SESSION" 2>/dev/null || true
+exec "$TMUX_BIN" new-session -d -s "$SESSION" -x 160 -y 48 \
+  "$PROFILE_DIR/dashboard/run-dashboard"

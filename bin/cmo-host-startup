@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Host-startup equivalent when cron/systemd are unavailable.
+# Invoke this from the host/container startup hook.
+set -euo pipefail
+exec /opt/data/profiles/itarang_cmo/bin/start-cmo-agents

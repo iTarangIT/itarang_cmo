@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Exit 0 only when a tmux session owns the expected listener as hermes."""
+from __future__ import annotations
+
+import os
+import pwd
+import subprocess
+import sys
+from pathlib import Path
+
+TMUX_BIN = Path("/opt/data/profiles/itarang_cmo/bin/tmux")
+EXPECTED_USER = "hermes"
+
+
+def fail(message: str) -> int:
+    print(message, file=sys.stderr)
+    return 1
+
+
+def descendants(root_pid: int) -> set[int]:
+    found = {root_pid}
+    pending = [root_pid]
+    while pending:
+        pid = pending.pop()
+        try:
+            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        except OSError:
+            continue
+        for value in children:
+            child = int(value)
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def listening_inodes(port: int) -> set[str]:
+    result: set[str] = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        try:
+            lines = table.read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) > 9 and fields[3] == "0A":
+                local_port = int(fields[1].rsplit(":", 1)[1], 16)
+                if local_port == port:
+                    result.add(fields[9])
+    return result
+
+
+def process_matches(pid: int, expected_uid: int, expected_script: str, sockets: set[str]) -> bool:
+    proc = Path(f"/proc/{pid}")
+    try:
+        status = proc.joinpath("status").read_text()
+        uid = int(status.split("Uid:", 1)[1].split()[0])
+        argv = [part.decode(errors="replace") for part in proc.joinpath("cmdline").read_bytes().split(b"\0") if part]
+    except (OSError, ValueError, IndexError):
+        return False
+    if uid != expected_uid or expected_script not in argv:
+        return False
+    try:
+        for descriptor in proc.joinpath("fd").iterdir():
+            try:
+                target = str(descriptor.readlink())
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target[8:-1] in sockets:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def main() -> int:
+    if len(sys.argv) != 4:
+        return fail(f"usage: {sys.argv[0]} SESSION PORT EXPECTED_SCRIPT")
+    session, port_text, expected_script = sys.argv[1:]
+    try:
+        port = int(port_text)
+        expected_uid = pwd.getpwnam(EXPECTED_USER).pw_uid
+    except (ValueError, KeyError):
+        return fail("invalid port or missing hermes user")
+    if not Path(expected_script).is_file():
+        return fail(f"expected server script is missing: {expected_script}")
+    result = subprocess.run(
+        [str(TMUX_BIN), "list-panes", "-t", session, "-F", "#{pane_dead} #{pane_pid}"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return fail(f"session is missing: {session}")
+    panes = [line.split() for line in result.stdout.splitlines() if line.strip()]
+    live_roots = [int(parts[1]) for parts in panes if len(parts) == 2 and parts[0] == "0" and parts[1].isdigit()]
+    if not live_roots:
+        return fail(f"session has no live pane: {session}")
+    sockets = listening_inodes(port)
+    if not sockets:
+        return fail(f"expected port is not listening: {port}")
+    candidates: set[int] = set()
+    for root in live_roots:
+        candidates.update(descendants(root))
+    for pid in sorted(candidates):
+        if process_matches(pid, expected_uid, expected_script, sockets):
+            return 0
+    return fail(
+        f"session {session} does not contain a {EXPECTED_USER}-owned {expected_script} listener on port {port}"
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

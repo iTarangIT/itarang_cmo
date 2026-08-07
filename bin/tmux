@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+TMUX_ROOT="/opt/data/.local/tmux-pkg/unpacked"
+export LD_LIBRARY_PATH="$TMUX_ROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$TMUX_ROOT/usr/bin/tmux" "$@"

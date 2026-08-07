@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROLE="$1"
+TASK_ID="$2"
+PROMPT_FILE="$3"
+PROFILE_DIR="/opt/data/profiles/itarang_cmo"
+TMUX_BIN="$PROFILE_DIR/bin/tmux"
+case "$ROLE" in social|seo|ads|content|ops) ;; *) echo "unknown role: $ROLE" >&2; exit 2 ;; esac
+[[ -f "$PROMPT_FILE" ]] || { echo "prompt file not found: $PROMPT_FILE" >&2; exit 2; }
+mkdir -p "$PROFILE_DIR/results/$ROLE"
+"$TMUX_BIN" has-session -t "cmo-$ROLE" 2>/dev/null || "$PROFILE_DIR/bin/start-cmo-agents" >/dev/null
+"$TMUX_BIN" send-keys -t "cmo-$ROLE" "run $PROMPT_FILE" Enter
+result="$PROFILE_DIR/results/$ROLE/$TASK_ID.summary"
+for _ in $(seq 1 180); do
+  if [[ -f "$result" ]]; then
+    cat "$result"
+    exit 0
+  fi
+  sleep 1
+done
+echo "Timed out waiting for cmo-$ROLE result: $result" >&2
+exit 1

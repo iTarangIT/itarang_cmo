@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Persistent role session worker. The tmux session stays alive; each dispatch
+# invokes Hermes in one-shot mode, which gives the specialist a fresh context.
+set -euo pipefail
+ROLE="$1"
+PROFILE_DIR="/opt/data/profiles/itarang_cmo"
+BIN="$PROFILE_DIR/bin"
+mkdir -p "$PROFILE_DIR/dispatch/$ROLE" "$PROFILE_DIR/results/$ROLE"
+export PATH="$BIN:/usr/local/bin:/usr/bin:/bin"
+export HERMES_HOME="$PROFILE_DIR"
+
+printf '[%s] persistent %s worker ready; waiting for dispatches\n' "$(date -Is)" "$ROLE"
+while true; do
+  printf 'cmo-%s> ' "$ROLE"
+  if ! IFS= read -r command; then
+    sleep 1
+    continue
+  fi
+  case "$command" in
+    run\ *)
+      request_file="${command#run }"
+      if [[ ! -f "$request_file" ]]; then
+        printf '[%s] missing request: %s\n' "$(date -Is)" "$request_file" >&2
+        continue
+      fi
+      task_id="$(basename "$request_file" .prompt)"
+      result_file="$PROFILE_DIR/results/$ROLE/$task_id.summary"
+      prompt_file="$PROFILE_DIR/dispatch/$ROLE/$task_id.worker-prompt"
+      cp "$request_file" "$prompt_file"
+      printf '[%s] starting %s with fresh Hermes context\n' "$(date -Is)" "$task_id"
+      set +e
+      usage_file="$PROFILE_DIR/dispatch/$ROLE/$task_id.usage.json"
+      output="$(hermes --profile itarang_cmo -z "$(cat "$prompt_file")" --usage-file "$usage_file" 2>&1)"
+      status=$?
+      if [[ -f "$usage_file" ]]; then
+        usage_provider="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("provider") or "unknown")' "$usage_file" 2>/dev/null || printf unknown)"
+        usage_model="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("model") or "unknown")' "$usage_file" 2>/dev/null || printf unknown)"
+        usage_cost="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("estimated_cost_usd") if d.get("estimated_cost_usd") is not None else "none")' "$usage_file" 2>/dev/null || printf none)"
+        "$PROFILE_DIR/scripts/spend-tracker.py" record --provider "$usage_provider" --model "$usage_model" --task-id "$task_id" --cost "$usage_cost" --status estimated >/dev/null 2>&1 || true
+      fi
+      set -e
+      if (( status == 0 )); then
+        # Hermes may print a review diff and a session id around the final answer.
+        # The orchestrator receives only the final concise response line.
+        summary="$(printf '%s\n' "$output" | sed '/^[[:space:]]*session_id:/d' | sed '/^[[:space:]]*$/d' | tail -n 1)"
+        printf '%s\n' "$summary" > "$result_file"
+        printf '[%s] SUMMARY_READY %s\n' "$(date -Is)" "$result_file"
+      else
+        printf 'Worker failed (exit %s):\n%s\n' "$status" "$output" > "$result_file"
+        printf '[%s] SUMMARY_FAILED %s\n' "$(date -Is)" "$result_file" >&2
+      fi
+      ;;
+    stop)
+      exit 0
+      ;;
+    *)
+      printf '[%s] ignored input; dispatch commands must be: run /absolute/path/to/TASK.prompt\n' "$(date -Is)" >&2
+      ;;
+  esac
+done

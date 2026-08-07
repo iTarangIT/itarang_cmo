@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+echo "DISABLED 2026-08-04: v1 orchestration decommissioned. Two parallel stacks ran against one tasks.md for 11 days. Do not re-enable without explicit founder approval." >&2
+exit 1
+set -euo pipefail
+PROFILE_DIR="/opt/data/profiles/itarang_cmo"
+export PATH="$PROFILE_DIR/bin:/usr/local/bin:/usr/bin:/bin"
+export HERMES_HOME="$PROFILE_DIR"
+TMUX_BIN="$PROFILE_DIR/bin/tmux"
+HEALTH_CHECK="$PROFILE_DIR/bin/dashboard-session-healthy"
+ROLES=(social seo ads content ops)
+
+session_running() {
+  local session="$1"
+  "$TMUX_BIN" has-session -t "$session" 2>/dev/null || return 1
+  [[ "$($TMUX_BIN list-panes -t "$session" -F '#{pane_dead}' 2>/dev/null | head -n 1)" == "0" ]]
+}
+
+start_session() {
+  local session="$1"
+  shift
+  if ! session_running "$session"; then
+    "$TMUX_BIN" kill-session -t "$session" 2>/dev/null || true
+    "$TMUX_BIN" new-session -d -s "$session" -x 160 -y 48 "$@"
+  fi
+}
+
+for role in "${ROLES[@]}"; do
+  start_session "cmo-$role" "$PROFILE_DIR/bin/cmo-agent-worker $role"
+done
+
+# The watchdog is the scheduler when cron/systemd are unavailable.  It runs
+# the orchestration cycle exactly once per hour, then the daily SEO clock check.
+start_session cmo-watchdog "bash -c 'while true; do /opt/data/profiles/itarang_cmo/bin/ensure-cmo-agents; /opt/data/profiles/itarang_cmo/scripts/hourly-cycle.py --once >>/opt/data/profiles/itarang_cmo/logs/hourly-cycle.log 2>&1 || true; /opt/data/profiles/itarang_cmo/scripts/morning-seo-job.py --due >>/opt/data/profiles/itarang_cmo/logs/morning-review.log 2>&1 || true; sleep 3600; done'"
+
+# Dashboard health requires the expected hermes-owned process to own its port;
+# a live tmux pane alone is not sufficient.
+if ! "$HEALTH_CHECK" cmo-dashboard 8080 "$PROFILE_DIR/dashboard/dashboard_server.py" 2>/dev/null; then
+  "$PROFILE_DIR/bin/run-dashboard"
+fi
+
+# Meeting task dashboard shares this watchdog's durable tmux runtime.
+if ! "$HEALTH_CHECK" meet-dashboard 8090 /opt/data/profiles/meet_ops/dashboard/dashboard_server.py 2>/dev/null; then
+  /opt/data/profiles/meet_ops/bin/run-meet-dashboard
+fi
+
+"$TMUX_BIN" ls

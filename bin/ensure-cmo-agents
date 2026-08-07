@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+echo "DISABLED 2026-08-04: v1 orchestration decommissioned. Two parallel stacks ran against one tasks.md for 11 days. Do not re-enable without explicit founder approval." >&2
+exit 1
+# Cron-safe, idempotent self-heal check for CMO sessions and dashboard.
+set -euo pipefail
+PROFILE_DIR="/opt/data/profiles/itarang_cmo"
+TMUX_BIN="$PROFILE_DIR/bin/tmux"
+START="$PROFILE_DIR/bin/start-cmo-agents"
+LOG="$PROFILE_DIR/logs/cmo-self-heal.log"
+HEALTH_CHECK="$PROFILE_DIR/bin/dashboard-session-healthy"
+mkdir -p "$(dirname "$LOG")"
+missing=()
+
+session_running() {
+  local session="$1"
+  "$TMUX_BIN" has-session -t "$session" 2>/dev/null || return 1
+  [[ "$($TMUX_BIN list-panes -t "$session" -F '#{pane_dead}' 2>/dev/null | head -n 1)" == "0" ]]
+}
+
+for role in social seo ads content ops; do
+  session_running "cmo-$role" || missing+=("cmo-$role")
+done
+session_running cmo-watchdog || missing+=("cmo-watchdog")
+"$HEALTH_CHECK" cmo-dashboard 8080 "$PROFILE_DIR/dashboard/dashboard_server.py" 2>/dev/null \
+  || missing+=("cmo-dashboard")
+"$HEALTH_CHECK" meet-dashboard 8090 /opt/data/profiles/meet_ops/dashboard/dashboard_server.py 2>/dev/null \
+  || missing+=("meet-dashboard")
+
+if ((${#missing[@]})); then
+  "$START" >/dev/null
+  failed=()
+  for component in "${missing[@]}"; do
+    case "$component" in
+      cmo-dashboard)
+        "$HEALTH_CHECK" cmo-dashboard 8080 "$PROFILE_DIR/dashboard/dashboard_server.py" 2>/dev/null \
+          || failed+=("$component")
+        ;;
+      meet-dashboard)
+        "$HEALTH_CHECK" meet-dashboard 8090 /opt/data/profiles/meet_ops/dashboard/dashboard_server.py 2>/dev/null \
+          || failed+=("$component")
+        ;;
+      *)
+        session_running "$component" || failed+=("$component")
+        ;;
+    esac
+  done
+  if ((${#failed[@]})); then
+    printf '%s recovery failed: %s\n' "$(date -Is)" "${failed[*]}" >> "$LOG"
+    exit 1
+  fi
+  printf '%s recovered: %s\n' "$(date -Is)" "${missing[*]}" >> "$LOG"
+fi
